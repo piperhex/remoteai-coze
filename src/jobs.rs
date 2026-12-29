@@ -10,7 +10,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 const MAX_JOBS: usize = 64;
 const MAX_ACTIVE: usize = 8;
@@ -75,6 +75,7 @@ impl JobControl {
         let sequence = journal.events.len() as u64 + 1;
         journal.events.push(Event { sequence, event });
         journal.bytes += bytes;
+        journal.updates.send_replace(());
         Ok(())
     }
 }
@@ -89,6 +90,7 @@ struct Event {
 struct Journal {
     events: Vec<Event>,
     bytes: usize,
+    updates: watch::Sender<()>,
 }
 
 struct Job {
@@ -180,6 +182,26 @@ impl JobManager {
             Err(error) => job.error = Some(error.to_string()),
         }
         job.finished = Some(Instant::now());
+        if let Some(events) = &job.control.events {
+            if let Ok(journal) = events.lock() {
+                journal.updates.send_replace(());
+            }
+        }
+    }
+
+    /// Subscribe before taking the first snapshot. Signals coalesce, the journal
+    /// retains every event, and completion also wakes readers without new events.
+    pub(crate) fn subscribe(&self, id: &str) -> Result<watch::Receiver<()>> {
+        let jobs = self.jobs.lock().map_err(|_| Error::Conflict)?;
+        let job = jobs.get(id).ok_or(Error::NotFound)?;
+        let journal = job
+            .control
+            .events
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .lock()
+            .map_err(|_| Error::Conflict)?;
+        Ok(journal.updates.subscribe())
     }
 
     pub fn status(&self, id: &str, after: u64) -> Result<Value> {
@@ -195,7 +217,7 @@ impl JobManager {
         let events: Vec<_> = journal
             .events
             .iter()
-            .filter(|event| event.sequence > after)
+            .skip(usize::try_from(after).unwrap_or(usize::MAX))
             .take(PAGE_SIZE)
             .collect();
         Ok(

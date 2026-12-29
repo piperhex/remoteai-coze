@@ -1,13 +1,10 @@
 import { displayText } from '../i18n/index';
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, api, errorText } from "../api";
+import { watchJob } from "../jobSocket";
+import { api, errorText } from "../api";
 import { msg, useT } from "../i18n";
 
 interface Progress { type?: string; stage?: string; completed?: number; total?: number }
-interface Job {
-  status: "running" | "completed" | "failed" | "cancelled";
-  events: { sequence: number; event: Progress }[]; error?: string;
-}
 /** Import progress as data: `label` is a Chinese source string, translated when it is rendered. */
 interface JobProgress { label: string; completed?: number; total?: number }
 
@@ -38,41 +35,29 @@ export function useKnowledgeJob(options: {
   }, [jobId, onError, storageKey]);
   useEffect(() => {
     if (!jobId) return;
-    let active = true;
-    let after = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      try {
-        const job = await api<Job>("job_status", { id: jobId, after });
-        if (!active) return;
-        for (const { sequence, event } of job.events) {
-          after = sequence;
-          if (event.type !== "progress") continue;
-          setProgress({ label: stageLabel(event.stage), completed: event.completed, total: event.total });
-        }
-        if (job.status === "running") { timer = setTimeout(() => void poll(), 500); return; }
-        sessionStorage.removeItem(storageKey); setJobId("");
-        setProgress(job.status === "completed" ? { label: msg("coze.index.importComplete") }
-          : job.status === "cancelled" ? { label: msg("coze.index.importCanceled") } : undefined);
-        // job.error is the untranslated Rust message; the panel translates errors when it renders them.
-        if (job.status === "failed") onError(job.error || msg("coze.index.couldnTCompleteTheImportTryAgain"));
-        if (job.status === "completed") await onComplete();
-      } catch (error) {
-        if (!active) return;
-        if (error instanceof ApiError && error.status === 404) {
-          sessionStorage.removeItem(storageKey); setJobId(""); setProgress(undefined);
-          onError(msg("coze.index.theLastImportHasAlreadyEndedOrTheConnectionRestarted")); return;
-        }
-        onError(errorText(error));
-        timer = setTimeout(() => void poll(), 2000);
+    return watchJob<Progress>(jobId, (job) => {
+      for (const { event } of job.events) {
+        if (event.type !== "progress") continue;
+        setProgress({ label: stageLabel(event.stage), completed: event.completed, total: event.total });
       }
-    };
-    void poll();
-    return () => { active = false; if (timer) clearTimeout(timer); };
+      if (job.status === "running") return;
+      sessionStorage.removeItem(storageKey); setJobId("");
+      setProgress(job.status === "completed" ? { label: msg("coze.index.importComplete") }
+        : job.status === "cancelled" ? { label: msg("coze.index.importCanceled") } : undefined);
+      // The panel translates the runtime error when rendering it.
+      if (job.status === "failed") onError(job.error || msg("coze.index.couldnTCompleteTheImportTryAgain"));
+      if (job.status === "completed") void onComplete().catch((error: unknown) => onError(errorText(error)));
+    }, (error) => {
+      if (error.status !== 503) sessionStorage.removeItem(storageKey);
+      setJobId(""); setProgress(undefined);
+      onError(error.status === 404 ? msg("coze.index.theLastImportHasAlreadyEndedOrTheConnectionRestarted")
+        : errorText(error));
+    });
   }, [jobId, onComplete, onError, storageKey]);
   const cancel = async () => {
     if (!jobId) return;
-    try { await api("job_cancel", { id: jobId }); setProgress({ label: msg("coze.index.cancelingImport") }); }
+    setProgress({ label: msg("coze.index.cancelingImport") });
+    try { await api("job_cancel", { id: jobId }); }
     catch (error) { onError(errorText(error)); }
   };
   const label = progress ? displayText(progress.label) : "";

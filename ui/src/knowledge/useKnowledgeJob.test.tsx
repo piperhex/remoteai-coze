@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ApiError, api } from "../api";
+import { JobPeer } from "../jobSocket.fixture";
+import { api } from "../api";
 import { setLanguage } from "../i18n";
 import { useKnowledgeJob } from "./useKnowledgeJob";
 
@@ -15,7 +16,7 @@ function Fixture() { value = useKnowledgeJob({ scope: "kb", onComplete, onError 
 
 beforeEach(async () => {
   vi.useFakeTimers(); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  sessionStorage.clear();
+  sessionStorage.clear(); JobPeer.install();
   root = createRoot(document.createElement("div"));
   await act(async () => root?.render(<Fixture />));
 });
@@ -27,37 +28,40 @@ afterEach(async () => {
 
 it("keeps the stage as data and translates the progress when the language changes", async () => {
   vi.mocked(api).mockResolvedValueOnce({ id: "job" });
-  vi.mocked(api).mockResolvedValueOnce({ status: "running",
-    events: [{ sequence: 1, event: { type: "progress", stage: "index", completed: 2, total: 5 } }] });
   await act(async () => value.start("import_document_start", {}));
+  const peer = JobPeer.current().open();
+  await act(async () => peer.job({ status: "running", lastSequence: 1,
+    events: [{ sequence: 1, event: { type: "progress", stage: "index", completed: 2, total: 5 } }] }));
   expect(value.progress).toBe("正在整理知识（2 / 5）");
   await act(async () => setLanguage("ru"));
   expect(value.progress).toBe("Индексация знаний… (2 из 5)");
   await act(async () => setLanguage("en"));
   expect(value.progress).toBe("Indexing knowledge… (2 / 5)");
-  vi.mocked(api).mockResolvedValueOnce({ status: "completed", events: [] });
-  await act(async () => vi.advanceTimersByTime(500));
+  await act(async () => vi.advanceTimersByTime(60000));
+  expect(api).toHaveBeenCalledTimes(1);
+  await act(async () => peer.job({ status: "completed", lastSequence: 1 }));
   expect(value.progress).toBe("Import complete");
   expect(onComplete).toHaveBeenCalledTimes(1);
 });
 
 it("reports an unknown stage as processing and passes Rust errors on untranslated", async () => {
   vi.mocked(api).mockResolvedValueOnce({ id: "job" });
-  vi.mocked(api).mockResolvedValueOnce({ status: "running",
-    events: [{ sequence: 1, event: { type: "progress", stage: "constructor" } }] });
   await act(async () => value.start("import_document_start", {}));
+  const peer = JobPeer.current().open();
+  await act(async () => peer.job({ status: "running", lastSequence: 1,
+    events: [{ sequence: 1, event: { type: "progress", stage: "constructor" } }] }));
   expect(value.progress).toBe("正在处理");
-  vi.mocked(api).mockResolvedValueOnce({ status: "failed", events: [], error: "文件内容无法读取。" });
   await act(async () => setLanguage("en"));
-  await act(async () => vi.advanceTimersByTime(500));
+  await act(async () => peer.job({ status: "failed", lastSequence: 1, error: "文件内容无法读取。" }));
   expect(onError).toHaveBeenLastCalledWith("文件内容无法读取。");
   expect(value.progress).toBe("");
 });
 
-it("treats a missing job (HTTP 404) as finished, whatever the error text", async () => {
+it("treats a missing job (status 404) as finished, whatever the error text", async () => {
   sessionStorage.setItem("coze-import-kb", "old");
-  vi.mocked(api).mockRejectedValueOnce(new ApiError("Not found", 404));
   await act(async () => root?.render(<Fixture key="restored" />));
+  const peer = JobPeer.current().open();
+  await act(async () => peer.frame({ type: "error", subscription: peer.subscription("old"), status: 404, error: "Not found" }));
   expect(sessionStorage.getItem("coze-import-kb")).toBeNull();
   expect(onError).toHaveBeenLastCalledWith("coze.index.theLastImportHasAlreadyEndedOrTheConnectionRestarted");
   expect(value.busy).toBe(false);

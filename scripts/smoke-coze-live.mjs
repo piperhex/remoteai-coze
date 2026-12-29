@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { watchJob } from "./job-stream.mjs";
 import { advancedSmoke } from "./smoke-coze-advanced.mjs";
 
 const [statePath, model, reportPath, imagePath, pdfPath] = process.argv.slice(2);
@@ -38,23 +39,12 @@ async function check(name, test) {
 }
 async function job(method, params) {
   const { id } = await command(method, params);
-  const events = [];
-  let after = 0;
-  let sawRunningDelta = false;
-  const deadline = Date.now() + 240_000;
-  while (Date.now() < deadline) {
-    const status = await command("job_status", { id, after });
-    events.push(...status.events);
-    after = status.events.at(-1)?.sequence ?? after;
-    sawRunningDelta ||= status.status === "running" && status.events.some(({ event }) => event.type === "delta");
-    if (status.status !== "running" && after >= status.lastSequence) {
-      assert.equal(status.status, "completed", status.error);
-      return { result: status.result, events, sawRunningDelta };
-    }
-    await delay(100);
-  }
-  await command("job_cancel", { id });
-  throw new Error(`${method} timed out`);
+  const status = await watchJob({ url, token, id, timeoutMs: 240_000 }).catch(async (error) => {
+    await command("job_cancel", { id });
+    throw error;
+  });
+  assert.equal(status.status, "completed", status.error);
+  return status;
 }
 const graph = (nodes) => ({
   nodes: [{ id: "start", name: "开始", type: "start" }, ...nodes,
@@ -114,15 +104,9 @@ try {
     await delay(500);
     const started = Date.now();
     await command("job_cancel", { id });
-    for (let count = 0; count < 50; count++) {
-      const state = await command("job_status", { id, after: 0 });
-      if (state.status !== "running") {
-        assert.equal(state.status, "cancelled");
-        return { cancelMs: Date.now() - started };
-      }
-      await delay(100);
-    }
-    throw new Error("Cancellation did not settle");
+    const state = await watchJob({ url, token, id, timeoutMs: 5000 });
+    assert.equal(state.status, "cancelled");
+    return { cancelMs: Date.now() - started };
   });
   const table = await create("table", "工具数据", { columns: ["code", "value"] });
   await command("import_table_rows", { tableId: table.id, name: "tool.csv",

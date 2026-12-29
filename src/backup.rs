@@ -6,72 +6,16 @@ use crate::{
 };
 use rusqlite::{backup::Backup, Connection, DatabaseName, OpenFlags};
 use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
-use tiny_http::{Header, Method, Request, Response};
-
 const MAX_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
 
-pub fn handle(services: &Services, mut request: Request) {
-    let result = if request.method() == &Method::Get {
-        return download(services, request);
-    } else if request.method() == &Method::Post {
-        restore_request(services, &mut request)
-    } else {
-        Err(Error::Invalid)
-    };
-    match result {
-        Ok(()) => crate::server::respond(request, 200, b"{}".to_vec(), "application/json"),
-        Err(error) => crate::server::respond(
-            request,
-            error.status(),
-            serde_json::json!({"error":error.to_string()})
-                .to_string()
-                .into_bytes(),
-            "application/json",
-        ),
-    }
+pub(crate) fn download(services: &Services) -> Result<std::fs::File> {
+    let _lease = services.maintenance.read().map_err(|_| Error::Conflict)?;
+    let temporary = tempfile::NamedTempFile::new()?;
+    export(&services.db, temporary.path())?;
+    Ok(temporary.into_file())
 }
 
-fn download(services: &Services, request: Request) {
-    let result = (|| {
-        let _lease = services.maintenance.read().map_err(|_| Error::Conflict)?;
-        let temporary = tempfile::tempdir()?;
-        let path = temporary.path().join("backup.sqlite3");
-        export(&services.db, &path)?;
-        let file = std::fs::File::open(path)?;
-        Ok::<_, Error>((temporary, file))
-    })();
-    match result {
-        Ok((_temporary, file)) => {
-            let mut response = Response::from_file(file);
-            for (key, value) in [
-                ("Content-Type", "application/octet-stream"),
-                (
-                    "Content-Disposition",
-                    "attachment; filename=remoteai-coze.coze",
-                ),
-                ("Cache-Control", "no-store"),
-                ("X-Content-Type-Options", "nosniff"),
-            ] {
-                if let Ok(header) = Header::from_bytes(key, value) {
-                    response.add_header(header);
-                }
-            }
-            if let Err(error) = request.respond(response) {
-                eprintln!("Backup download disconnected: {error}");
-            }
-        }
-        Err(error) => crate::server::respond(
-            request,
-            error.status(),
-            serde_json::json!({"error":error.to_string()})
-                .to_string()
-                .into_bytes(),
-            "application/json",
-        ),
-    }
-}
-
-fn restore_request(services: &Services, request: &mut Request) -> Result<()> {
+pub(crate) fn restore_request(services: &Services, reader: impl Read) -> Result<()> {
     let _lease = services
         .maintenance
         .try_write()
@@ -79,10 +23,7 @@ fn restore_request(services: &Services, request: &mut Request) -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let path = temporary.path().join("restore.sqlite3");
     let mut file = std::fs::File::create(&path)?;
-    let copied = std::io::copy(
-        &mut request.as_reader().take(MAX_BACKUP_BYTES + 1),
-        &mut file,
-    )?;
+    let copied = std::io::copy(&mut reader.take(MAX_BACKUP_BYTES + 1), &mut file)?;
     if copied > MAX_BACKUP_BYTES {
         return Err(Error::Limit);
     }

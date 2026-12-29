@@ -1,25 +1,45 @@
+mod job_socket;
+
 use crate::{
     api::{self, Services},
     error::{ApiError, Error, Result},
     mcp,
 };
+use futures_util::TryStreamExt;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
+use hyper::{
+    body::{Bytes, Frame, Incoming},
+    server::conn::http1,
+    service::service_fn,
+    HeaderMap, Method, Request, Response, StatusCode,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::Value;
 use std::{
-    io::Read,
+    convert::Infallible,
+    io::{self, Read},
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
-    thread,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use tokio::sync::Semaphore;
+use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
 
+type Body = UnsyncBoxBody<Bytes, io::Error>;
+type Reply = Response<Body>;
 const MAX_REQUEST: u64 = 48 * 1024 * 1024;
 const WORKERS: usize = 8;
 
 pub struct Host {
-    pub server: Arc<Server>,
+    listener: Mutex<Option<TcpListener>>,
+    address: SocketAddr,
     pub url: String,
     token: String,
     assets: PathBuf,
+    slots: Arc<Semaphore>,
+    workers: Arc<Semaphore>,
+    sockets: Arc<Semaphore>,
 }
 
 impl Host {
@@ -27,141 +47,180 @@ impl Host {
         if token.len() < 32 {
             return Err(Error::Unauthorized);
         }
-        let server = Server::http(("127.0.0.1", 0)).map_err(|_| Error::Network)?;
-        let address = server.server_addr().to_ip().ok_or(Error::Network)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
         Ok(Self {
-            server: Arc::new(server),
             url: format!("http://{address}"),
+            listener: Mutex::new(Some(listener)),
+            address,
             token,
             assets,
+            slots: Arc::new(Semaphore::new(WORKERS + 16)),
+            workers: Arc::new(Semaphore::new(WORKERS)),
+            sockets: Arc::new(Semaphore::new(32)),
         })
     }
 
     pub fn run(self: Arc<Self>, services: Arc<Services>) -> Result<()> {
-        let (sender, receiver) = mpsc::sync_channel::<Request>(16);
-        let receiver = Arc::new(Mutex::new(receiver));
-        for index in 0..WORKERS {
-            let (host, services, receiver) = (self.clone(), services.clone(), receiver.clone());
-            thread::Builder::new()
-                .name(format!("coze-worker-{index}"))
-                .spawn(move || loop {
-                    let request = match receiver.lock() {
-                        Ok(receiver) => receiver.recv(),
-                        Err(_) => return,
-                    };
-                    match request {
-                        Ok(request) => host.handle(&services, request),
-                        Err(_) => break,
-                    }
-                })?;
-        }
-        for request in self.server.incoming_requests() {
-            if request.url() == "/health" {
-                respond(
-                    request,
-                    200,
-                    b"{\"ready\":true}".to_vec(),
-                    "application/json",
-                );
-                continue;
-            }
-            if let Err(error) = sender.try_send(request) {
-                match error {
-                    mpsc::TrySendError::Full(request)
-                    | mpsc::TrySendError::Disconnected(request) => {
-                        respond(request, 503, b"Busy".to_vec(), "text/plain")
-                    }
-                }
-            }
-        }
-        Ok(())
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(self.serve(services))
     }
 
-    fn handle(&self, services: &Services, mut request: Request) {
-        let path = request.url().split('?').next().unwrap_or("");
-        if path == "/backup" {
-            match self.authorize(services, &request).and_then(|scoped| {
-                if scoped.principal.is_owner() {
-                    Ok(scoped)
-                } else {
-                    Err(Error::Unauthorized)
+    async fn serve(self: Arc<Self>, services: Arc<Services>) -> Result<()> {
+        // Transfer the original listener without duplicating its socket handle on Windows.
+        let listener = self
+            .listener
+            .lock()
+            .map_err(|_| Error::Conflict)?
+            .take()
+            .ok_or(Error::Conflict)?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let (host, services) = (self.clone(), services.clone());
+            tokio::spawn(async move {
+                let handler = service_fn(move |request| {
+                    let (host, services) = (host.clone(), services.clone());
+                    async move {
+                        let reply = host
+                            .route(services, request)
+                            .await
+                            .unwrap_or_else(error_reply);
+                        Ok::<_, Infallible>(reply)
+                    }
+                });
+                // Never include request headers or payloads in transport diagnostics.
+                if let Err(error) = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(15))
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .with_upgrades()
+                    .await
+                {
+                    if !error.is_incomplete_message() && !error.is_canceled() {
+                        eprintln!("Coze local HTTP connection failed");
+                    }
                 }
-            }) {
-                Ok(scoped) => crate::backup::handle(&scoped, request),
-                Err(error) => respond(
-                    request,
-                    error.status(),
-                    serde_json::json!({"error":error.to_string()})
-                        .to_string()
-                        .into_bytes(),
-                    "application/json",
-                ),
-            }
-            return;
+            });
         }
-        if request.method() == &Method::Get && !matches!(path, "/api" | "/mcp") {
-            let result = asset(&self.assets, path);
-            match result {
-                Ok((bytes, mime)) => respond(request, 200, bytes, mime),
-                Err(_) => respond(request, 404, b"Not found".to_vec(), "text/plain"),
-            }
-            return;
+    }
+
+    async fn route(
+        self: Arc<Self>,
+        services: Arc<Services>,
+        request: Request<Incoming>,
+    ) -> Result<Reply> {
+        if request.uri().path() == job_socket::PATH {
+            return job_socket::upgrade(self, services, request);
         }
-        let result = self.authorize(services, &request).and_then(|scoped| {
-            let services = &scoped;
-            let mcp = request.url() == "/mcp";
-            if request.method() != &Method::Post || (!mcp && request.url() != "/api") {
-                return Err(Error::Invalid);
-            }
-            let mut bytes = Vec::new();
-            request
-                .as_reader()
-                .take(MAX_REQUEST + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_REQUEST {
-                return Err(Error::Limit);
-            }
-            if mcp {
-                let _lease = services.maintenance.read().map_err(|_| Error::Conflict)?;
-                let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                Ok(mcp::dispatch(services, &value).unwrap_or(Value::Null))
-            } else {
-                let command = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                api::dispatch(services, command)
-            }
-        });
-        match result {
-            Ok(value) => respond(
-                request,
-                200,
-                value.to_string().into_bytes(),
+        if request.uri() == "/health" {
+            return Ok(reply(
+                StatusCode::OK,
+                br#"{"ready":true}"#.to_vec(),
                 "application/json",
-            ),
-            Err(error) => {
-                eprintln!("Coze request failed: {error:?}");
-                let body = serde_json::to_vec(&ApiError {
-                    error: error.to_string(),
-                })
-                .unwrap_or_default();
-                respond(request, error.status(), body, "application/json");
-            }
+            ));
         }
+        // Preserve the bounded HTTP worker pool. Long-lived subscriptions never hold a worker.
+        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+            return Ok(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                b"Busy".to_vec(),
+                "text/plain",
+            ));
+        };
+        let worker = self
+            .workers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Limit)?;
+        tokio::task::spawn_blocking(move || {
+            let _permits = (slot, worker);
+            self.handle(&services, request)
+        })
+        .await
+        .map_err(|_| Error::Limit)?
     }
 
-    fn authorize(&self, services: &Services, request: &Request) -> Result<Services> {
-        let header = |name: &'static str| {
-            request
-                .headers()
-                .iter()
-                .find(|header| header.field.equiv(name))
-                .map(|header| header.value.as_str())
+    fn handle(&self, services: &Services, request: Request<Incoming>) -> Result<Reply> {
+        let path = request.uri().path();
+        if request.method() == Method::GET && !matches!(path, "/api" | "/mcp" | "/backup") {
+            let mut response = match asset(&self.assets, path) {
+                Ok((bytes, mime)) => reply(StatusCode::OK, bytes, mime),
+                Err(_) => reply(StatusCode::NOT_FOUND, b"Not found".to_vec(), "text/plain"),
+            };
+            // WebViews differ in whether 'self' matches a WebSocket. Allow only this listener.
+            let policy = format!("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                img-src 'self' data: blob:; connect-src 'self' ws://{}; object-src 'none'; base-uri 'none'; form-action 'none'",
+                self.address);
+            response.headers_mut().insert(
+                "content-security-policy",
+                policy.parse().map_err(|_| Error::Invalid)?,
+            );
+            return Ok(response);
+        }
+        let scoped = self.authorize(services, request.headers())?;
+        let (parts, body) = request.into_parts();
+        let reader = SyncIoBridge::new(StreamReader::new(
+            body.into_data_stream().map_err(io::Error::other),
+        ));
+        if parts.uri.path() == "/backup" {
+            if !scoped.principal.is_owner() {
+                return Err(Error::Unauthorized);
+            }
+            return match parts.method {
+                Method::GET => backup_reply(crate::backup::download(&scoped)?),
+                Method::POST => {
+                    crate::backup::restore_request(&scoped, reader)?;
+                    Ok(reply(StatusCode::OK, b"{}".to_vec(), "application/json"))
+                }
+                _ => Err(Error::Invalid),
+            };
+        }
+        let mcp = parts.uri == "/mcp";
+        if parts.method != Method::POST || (!mcp && parts.uri != "/api") {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = Vec::new();
+        reader.take(MAX_REQUEST + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_REQUEST {
+            return Err(Error::Limit);
+        }
+        let value = if mcp {
+            let _lease = scoped.maintenance.read().map_err(|_| Error::Conflict)?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            mcp::dispatch(&scoped, &value).unwrap_or(Value::Null)
+        } else {
+            let command = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+            api::dispatch(&scoped, command)?
         };
-        if header("Origin").is_some_and(|origin| origin != self.url) {
+        Ok(reply(
+            StatusCode::OK,
+            value.to_string().into_bytes(),
+            "application/json",
+        ))
+    }
+
+    fn authorize(&self, services: &Services, headers: &HeaderMap) -> Result<Services> {
+        if headers
+            .get_all("origin")
+            .iter()
+            .any(|origin| origin != self.url.as_str())
+        {
             return Err(Error::Unauthorized);
         }
-        let token = header("Authorization")
+        let token = headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(Error::Unauthorized)?;
+        self.scope(services, token)
+    }
+
+    fn scope(&self, services: &Services, token: &str) -> Result<Services> {
         let actual = token.as_bytes();
         let different = actual
             .iter()
@@ -176,7 +235,58 @@ impl Host {
     }
 }
 
-pub(crate) fn respond(request: Request, status: u16, body: Vec<u8>, mime: &str) {
+fn full(bytes: Vec<u8>) -> Body {
+    Full::new(Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn reply(status: StatusCode, bytes: Vec<u8>, mime: &'static str) -> Reply {
+    Response::builder()
+        .status(status)
+        .header("content-type", mime)
+        .header("x-content-type-options", "nosniff")
+        .header("cache-control", "no-store")
+        .header("referrer-policy", "no-referrer")
+        .header(
+            "content-security-policy",
+            "default-src 'none'; base-uri 'none'; form-action 'none'",
+        )
+        .body(full(bytes))
+        .expect("static response headers")
+}
+
+fn error_reply(error: Error) -> Reply {
+    let body = serde_json::to_vec(&ApiError {
+        error: error.to_string(),
+    })
+    .unwrap_or_default();
+    reply(
+        StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        body,
+        "application/json",
+    )
+}
+
+fn backup_reply(file: std::fs::File) -> Result<Reply> {
+    let length = file.metadata()?.len();
+    let stream = ReaderStream::new(tokio::fs::File::from_std(file)).map_ok(Frame::data);
+    Response::builder()
+        .header("content-type", "application/octet-stream")
+        .header(
+            "content-disposition",
+            "attachment; filename=remoteai-coze.coze",
+        )
+        .header("content-length", length)
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(StreamBody::new(stream).boxed_unsync())
+        .map_err(|_| Error::Invalid)
+}
+
+// The separately configured external tools listener retains its original HTTP transport.
+pub(crate) fn respond(request: tiny_http::Request, status: u16, body: Vec<u8>, mime: &str) {
+    use tiny_http::{Header, Response, StatusCode};
     let mut response = Response::from_data(body).with_status_code(StatusCode(status));
     for (key, value) in [("Content-Type", mime), ("X-Content-Type-Options", "nosniff"),
         ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"),
