@@ -1,3 +1,7 @@
 {
-  "coze.application.title": "Application"
+  "coze.application.title": "Application",
+  "coze.knowledge.progressUnavailable": "Import progress is unavailable. The import may still be running.",
+  "coze.knowledge.checkProgress": "Check progress",
+  "coze.knowledge.checkingProgress": "Checking import progress…",
+  "coze.knowledge.waitBeforeUploading": "Check the previous import before adding more files."
 }

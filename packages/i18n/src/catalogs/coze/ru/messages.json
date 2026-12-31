@@ -1,3 +1,7 @@
 {
-  "coze.application.title": "Приложение"
+  "coze.application.title": "Приложение",
+  "coze.knowledge.progressUnavailable": "Не удалось проверить ход импорта. Возможно, он ещё идёт.",
+  "coze.knowledge.checkProgress": "Проверить ход импорта",
+  "coze.knowledge.checkingProgress": "Проверяем ход импорта…",
+  "coze.knowledge.waitBeforeUploading": "Прежде чем добавить файлы, проверьте результат предыдущего импорта."
 }

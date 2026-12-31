@@ -37,6 +37,7 @@ export function KnowledgePanel({ resource }: { resource: Resource }) {
     setDocuments(documents); setSources(sources);
   }, [resource.id]);
   const job = useKnowledgeJob({ scope: resource.id, onComplete: refresh, onError: setError });
+  useEffect(() => { if (!job.busy) setRefreshId(""); }, [job.busy]);
   useEffect(() => { void refresh().catch((error: unknown) => setError(errorText(error))); }, [refresh]);
   const refreshWeb = async (id: string) => {
     if (job.busy) return;
@@ -50,17 +51,25 @@ export function KnowledgePanel({ resource }: { resource: Resource }) {
   };
   const chunkSize = t("coze.index.chunkSizeCharacters");
   const chunkOverlap = t("coze.index.overlapCharacters");
+  const importStatus = job.progress && <Space wrap>
+    <span role="status" style={{ display: "inline-block", maxWidth: 400 }}>{job.progress}</span>
+    <Space wrap>
+      {job.disconnected && <Button type="primary" size="small" onClick={job.resume}>
+        {t("coze.knowledge.checkProgress")}</Button>}
+      {job.cancellable && <Button size="small" onClick={() => void job.cancel()}>
+        {t("coze.index.cancelImport")}</Button>}
+    </Space>
+  </Space>;
   return <div className="two-columns">
     <section className="panel"><h2>{t("coze.index.documents")} <Tag>{documents.length}</Tag></h2>
       <p>{t("coze.index.importedFilesAreTurnedIntoKnowledgeAutomaticallyUseItIn")}</p>
       {error && <Alert type="error" message={displayError(error)} />}
+      {importStatus && <Alert type={job.disconnected ? "warning" : "info"} showIcon message={importStatus} />}
       <Space wrap><label>{chunkSize} <InputNumber aria-label={chunkSize} min={100} max={2000} value={size}
         onChange={(value) => setSize(value ?? 500)} /></label>
         <label>{chunkOverlap} <InputNumber aria-label={chunkOverlap} min={0} max={Math.floor(size / 2) - 1}
           value={overlap} onChange={(value) => setOverlap(value ?? 0)} /></label></Space>
       <KnowledgeImport knowledgeId={resource.id} chunk={{ size, overlap }} job={job} onError={setError} />
-      {job.progress && <Space wrap><span role="status">{job.progress}</span>
-        {job.cancellable && <Button size="small" onClick={() => void job.cancel()}>{t("coze.index.cancelImport")}</Button>}</Space>}
       <List dataSource={documents} locale={{ emptyText: t("coze.index.noDocumentsYet") }} renderItem={(document) => <List.Item actions={[
         <Button key="view" type="text" onClick={() => void api<{ id: string; text: string }[]>("read_chunks",
           { id: document.id }).then((chunks) => setPreview({ name: document.name, chunks }))
@@ -74,7 +83,8 @@ export function KnowledgePanel({ resource }: { resource: Resource }) {
         description={<><div>{t("coze.index.chunksKb",
           { chunks: document.chunks, size: kilobytes(document.bytes, language) })}</div>
           <DocumentSource source={sources.find((source) => source.documentId === document.id)}
-            busy={job.busy && refreshId === document.id} onRefresh={() => void refreshWeb(document.id)}
+            disabled={job.busy} busy={job.busy && !job.disconnected && refreshId === document.id}
+            onRefresh={() => void refreshWeb(document.id)}
             onPreview={() => void api<SourceInfo>("document_source", { id: document.id }).then(setImage)
               .catch((error: unknown) => setError(errorText(error)))} /></>} /></List.Item>} />
     </section>

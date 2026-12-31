@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { resources } from '../src/catalogs/coze';
+import newMessages from '../src/catalogs/coze/zh/messages.json';
 import kinds from '../src/copy/coze/kinds';
 import { createI18n, applications } from '../src';
 
@@ -15,7 +16,8 @@ function sorted(value: unknown): unknown {
 
 it('preserves all pre-extraction Chinese, English and Russian translations', () => {
   const dictionaries = resources as Record<string, Record<string, string>>;
-  const entries = Object.keys(dictionaries.zh).filter(key => key !== 'coze.application.title')
+  // Only migrated*.json existed before extraction. New messages live in messages.json.
+  const entries = Object.keys(dictionaries.zh).filter(key => !Object.hasOwn(newMessages, key))
     .map(key => [dictionaries.zh[key], dictionaries.en[key], dictionaries.ru[key]])
     .sort((a, b) => a[0].localeCompare(b[0], 'en'));
   expect(createHash('sha256').update(JSON.stringify(entries)).digest('hex'))

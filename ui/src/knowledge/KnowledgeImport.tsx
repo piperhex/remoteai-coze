@@ -19,6 +19,9 @@ export function KnowledgeImport({ knowledgeId, chunk, job, onError }: Props) {
   const [url, setUrl] = useState("");
   const [reading, setReading] = useState(false);
   const busy = reading || job.busy;
+  const processing = busy && !job.disconnected;
+  const uploadLabel = processing
+    ? t("coze.index.processingContentPleaseWait") : t("coze.index.dropAFileHereOrClickToChooseOne");
   useEffect(() => {
     let active = true;
     void api<Model[]>("models").then((items) => { if (active) setModels(items); }).catch(() => {
@@ -50,7 +53,7 @@ export function KnowledgeImport({ knowledgeId, chunk, job, onError }: Props) {
         {t("coze.index.recognizeTextInScannedPdfs")}</Checkbox>
       <Upload.Dragger accept=".txt,.md,.markdown,.pdf,.docx,.csv,.json,.tsv,.xlsx,.png,.jpg,.jpeg,.webp"
         showUploadList={false} disabled={busy} beforeUpload={(file) => { void upload(file); return false; }}>
-        <FileUp size={30} /><p>{busy ? t("coze.index.processingContentPleaseWait") : t("coze.index.dropAFileHereOrClickToChooseOne")}</p>
+        <FileUp size={30} /><p>{job.disconnected ? t("coze.knowledge.waitBeforeUploading") : uploadLabel}</p>
         <small>{t("coze.index.documentsUpTo32MbImagesUpTo16Mb")}</small>
       </Upload.Dragger>
       <small>{t("coze.index.theSelectedModelRecognizesImagesAndScansThenYouCan")}</small>
@@ -58,7 +61,7 @@ export function KnowledgeImport({ knowledgeId, chunk, job, onError }: Props) {
     { key: "web", label: t("coze.index.webPage"), children: <Space direction="vertical" style={{ width: "100%" }}>
       <Input aria-label={t("coze.index.webPageUrl")} placeholder="https://example.com/article" value={url}
         onChange={(event) => setUrl(event.target.value)} disabled={busy} />
-      <Button type="primary" loading={busy} disabled={!url.trim()} onClick={() => void job.start(
+      <Button type="primary" loading={processing} disabled={busy || !url.trim()} onClick={() => void job.start(
         "import_web_document_start", { knowledgeId, url: url.trim(), chunk })}>{t("coze.index.importWebPage")}</Button>
       <small>{t("coze.index.importsTextFromPublicWebPagesForContentThatRequires")}</small>
     </Space> },

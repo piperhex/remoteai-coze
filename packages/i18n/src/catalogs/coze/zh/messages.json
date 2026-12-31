@@ -1,3 +1,7 @@
 {
-  "coze.application.title": "应用"
+  "coze.application.title": "应用",
+  "coze.knowledge.progressUnavailable": "暂时无法获取导入进度，任务可能仍在进行。",
+  "coze.knowledge.checkProgress": "查看进度",
+  "coze.knowledge.checkingProgress": "正在获取导入进度…",
+  "coze.knowledge.waitBeforeUploading": "确认上次导入结果后，可继续添加文件。"
 }

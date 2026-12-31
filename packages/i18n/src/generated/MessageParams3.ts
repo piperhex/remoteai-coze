@@ -107,4 +107,8 @@ export interface MessageParams3 {
   "coze.index.youVeReachedTheMaximumNumberOfNodes": Record<string, never>;
   "coze.index.zoomIn": Record<string, never>;
   "coze.index.zoomOut": Record<string, never>;
+  "coze.knowledge.checkingProgress": Record<string, never>;
+  "coze.knowledge.checkProgress": Record<string, never>;
+  "coze.knowledge.progressUnavailable": Record<string, never>;
+  "coze.knowledge.waitBeforeUploading": Record<string, never>;
 }

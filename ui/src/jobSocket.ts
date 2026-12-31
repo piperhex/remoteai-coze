@@ -13,7 +13,7 @@ interface Subscription {
   id: string;
   after: number;
   update: (job: JobUpdate<unknown>) => void;
-  error: (error: ApiError) => void;
+  error: (error: ApiError, after: number) => void;
 }
 
 type Frame = { type: "ready" } |
@@ -59,7 +59,7 @@ function fail(error: ApiError, subscription?: number | null) {
   }
   const item = subscriptions.get(subscription);
   release(subscription);
-  item?.error(error);
+  item?.error(error, item.after);
 }
 
 function reconnect() {
@@ -134,13 +134,17 @@ function connect() {
   peer.onerror = () => { if (socket === peer) reconnect(); };
 }
 
-/** One socket per window. Only a transport failure schedules another connection. */
+/**
+ * One socket per window. Only a transport failure schedules another connection.
+ * On failure, the caller may explicitly resume this job from the last delivered
+ * sequence. The server's lastSequence can point beyond the current page.
+ */
 export function watchJob<E, R = unknown>(id: string, update: (job: JobUpdate<E, R>) => void,
-  error: (error: ApiError) => void): () => void {
+  error: Subscription["error"], after = 0): () => void {
   if (credential !== undefined && credential !== session()) fail(unavailable());
   credential = session();
   const subscription = ++nextId;
-  const item: Subscription = { id, after: 0, update: (job) => update(job as JobUpdate<E, R>), error };
+  const item: Subscription = { id, after, update: (job) => update(job as JobUpdate<E, R>), error };
   subscriptions.set(subscription, item);
   if (ready) subscribe(subscription, item);
   else connect();

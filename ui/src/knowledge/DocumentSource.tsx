@@ -6,14 +6,17 @@ export interface SourceInfo {
   mimeType: string; updatedAt: string; contentBase64?: string;
 }
 
-interface Props { source?: SourceInfo; busy: boolean; onRefresh: () => void; onPreview: () => void }
+interface Props {
+  source?: SourceInfo; busy: boolean; disabled: boolean; onRefresh: () => void; onPreview: () => void;
+}
 
-export function DocumentSource({ source, busy, onRefresh, onPreview }: Props) {
+export function DocumentSource({ source, busy, disabled, onRefresh, onPreview }: Props) {
   const t = useT();
   if (!source) return null;
   if (source.kind === "web") return <Space wrap>
     <Tag>{t("coze.index.webPage")}</Tag><a href={source.url} target="_blank" rel="noreferrer">{t("coze.index.viewSource")}</a>
-    <Button size="small" type="link" loading={busy} onClick={onRefresh}>{t("coze.index.updatePageContent")}</Button>
+    <Button size="small" type="link" disabled={disabled} loading={busy} onClick={onRefresh}>
+      {t("coze.index.updatePageContent")}</Button>
   </Space>;
   return <Space><Tag>{source.kind === "image" ? t("coze.index.image") : t("coze.index.scannedPdf")}</Tag>
     {source.kind === "image" && <Button size="small" type="link" onClick={onPreview}>{t("coze.index.viewOriginalImage")}</Button>}</Space>;

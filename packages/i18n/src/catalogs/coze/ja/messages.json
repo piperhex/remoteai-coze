@@ -1,3 +1,7 @@
 {
-  "coze.application.title": "アプリケーション"
+  "coze.application.title": "アプリケーション",
+  "coze.knowledge.progressUnavailable": "現在、進捗を確認できません。インポートは続いている可能性があります。",
+  "coze.knowledge.checkProgress": "進捗を確認",
+  "coze.knowledge.checkingProgress": "インポートの進捗を確認しています…",
+  "coze.knowledge.waitBeforeUploading": "前回のインポート結果を確認してから、ファイルを追加してください。"
 }
